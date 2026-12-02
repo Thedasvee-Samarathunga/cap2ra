@@ -164,8 +164,9 @@ namespace Captura
                 StartInfo =
                 {
                     FileName = FFmpegExePath,
-                    // -hide_banner keeps the log short so the real error is easy to spot
-                    Arguments = "-hide_banner " + Arguments,
+                    // -hide_banner keeps the log short so the real error is easy to spot.
+                    // -y: never stop at the "File exists. Overwrite?" prompt (stdin is redirected, so it would hang forever).
+                    Arguments = "-hide_banner -y " + Arguments,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardError = true,

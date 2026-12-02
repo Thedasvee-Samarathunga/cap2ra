@@ -51,9 +51,11 @@ namespace Captura.Models
 
             var argsBuilder = new FFmpegArgsBuilder();
 
+            // -thread_queue_size is not passed on the inputs: current FFmpeg builds reject it there
+            // (exit code -22) and it is no longer needed since each input runs on its own thread.
+
             // Captured frames are 32-bit BGRA
             argsBuilder.AddInputPipe(videoPipeName)
-                .AddArg("-thread_queue_size 1024")
                 .AddArg($"-framerate {Args.FrameRate}")
                 .SetFormat("rawvideo")
                 .AddArg("-pix_fmt bgra")
@@ -95,7 +97,6 @@ namespace Captura.Models
                 var audioPipeName = GetPipeName();
 
                 argsBuilder.AddInputPipe(audioPipeName)
-                    .AddArg("-thread_queue_size 1024")
                     .SetFormat("s16le")
                     .SetAudioCodec("pcm_s16le")
                     .SetAudioFrequency(Args.Frequency)
