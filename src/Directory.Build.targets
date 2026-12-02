@@ -1,0 +1,27 @@
+<Project>
+  <!--
+    The build ships the 32-bit bass.dll / bassmix.dll. AnyCPU executables without Prefer32Bit run
+    as 64-bit on 64-bit Windows and cannot load them, so force 32-bit for the executables.
+  -->
+  <PropertyGroup Condition="'$(OutputType)' == 'WinExe' or '$(OutputType)' == 'Exe'">
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Prefer32Bit>true</Prefer32Bit>
+  </PropertyGroup>
+
+  <!--
+    ManagedBass is compiled against System.Runtime. With the .NET 4.6.1 reference assemblies
+    package that facade is not always picked up, causing CS0012. Add it from the Facades folder.
+  -->
+  <Target Name="AddSystemRuntimeFacade"
+          AfterTargets="GetReferenceAssemblyPaths"
+          BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <_CapturaTfDir Include="$(TargetFrameworkDirectory)" />
+      <_CapturaFacade Include="@(_CapturaTfDir->'%(FullPath)\Facades\System.Runtime.dll')" />
+      <Reference Include="@(_CapturaFacade)"
+                 Condition="Exists('%(_CapturaFacade.Identity)')">
+        <Private>False</Private>
+      </Reference>
+    </ItemGroup>
+  </Target>
+</Project>
