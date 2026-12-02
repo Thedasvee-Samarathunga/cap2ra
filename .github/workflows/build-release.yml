@@ -1,0 +1,199 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ master, main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed to create releases/tags
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CONFIGURATION: Release
+  BASE_VERSION: '8.0'              # branch builds become 8.0.<run number>
+  BRANCH_BUILDS_PRERELEASE: 'false' # set 'true' to mark non-tag releases as pre-release
+  REFASM_VERSION: '1.0.3'
+
+jobs:
+  build:
+    runs-on: windows-2022
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Whole source tree is kept in one archive to stay under GitHub's upload limits
+      - name: Unpack source
+        shell: pwsh
+        run: |
+          Expand-Archive Captura-src.zip -DestinationPath . -Force
+          if (-not (Test-Path src/Captura.sln)) { throw 'src/Captura.sln missing after unpack' }
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - uses: NuGet/setup-nuget@v2
+
+      # ---------- Version ----------
+      - name: Work out version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME
+            $full = $tag.TrimStart('v')
+            $numeric = ($full -split '-')[0]
+            $pre = if ($full -like '*-*') { 'true' } else { 'false' }
+          } else {
+            $numeric = "$env:BASE_VERSION.$env:GITHUB_RUN_NUMBER"
+            $tag = "v$numeric"
+            $pre = $env:BRANCH_BUILDS_PRERELEASE
+          }
+          "version=$numeric"  >> $env:GITHUB_OUTPUT
+          "tag=$tag"          >> $env:GITHUB_OUTPUT
+          "prerelease=$pre"   >> $env:GITHUB_OUTPUT
+          Write-Host "Version $numeric  Tag $tag  Pre-release $pre"
+
+      - name: Stamp AssemblyVersion
+        shell: pwsh
+        run: |
+          foreach ($f in 'src/Captura/Properties/AssemblyInfo.cs', 'src/Captura.Console/Properties/AssemblyInfo.cs') {
+            (Get-Content $f -Raw) -replace 'AssemblyVersion\("[^"]*"\)', "AssemblyVersion(`"${{ steps.ver.outputs.version }}`")" |
+              Set-Content $f -NoNewline
+          }
+
+      - name: Embed API keys (optional)
+        shell: pwsh
+        env:
+          IMGUR_CLIENT_ID: ${{ secrets.IMGUR_CLIENT_ID }}
+        run: |
+          if (-not $env:IMGUR_CLIENT_ID) { Write-Host 'No IMGUR_CLIENT_ID secret - skipping'; exit 0 }
+          $f = 'src/Captura.Core/ApiKeys.cs'
+          (Get-Content $f -Raw).Replace('Get("imgur_client_id")', "`"$env:IMGUR_CLIENT_ID`"") | Set-Content $f -NoNewline
+
+      # ---------- .NET 4.6.1 reference assemblies (not on current runners) ----------
+      - name: Get .NET 4.6.1 reference assemblies
+        shell: pwsh
+        run: |
+          nuget install Microsoft.NETFramework.ReferenceAssemblies.net461 -Version $env:REFASM_VERSION -OutputDirectory temp/refasm -NonInteractive
+          $p = Resolve-Path "temp/refasm/Microsoft.NETFramework.ReferenceAssemblies.net461.$env:REFASM_VERSION/build/.NETFramework/v4.6.1"
+          "FRAMEWORK_PATH=$p" >> $env:GITHUB_ENV
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ hashFiles('Captura-src.zip') }}
+          restore-keys: nuget-
+
+      # ---------- Build ----------
+      - name: Build
+        shell: pwsh
+        run: |
+          $common = @("/p:Configuration=$env:CONFIGURATION", "/p:FrameworkPathOverride=$env:FRAMEWORK_PATH", '/m', '/v:minimal', '/nologo')
+          msbuild src/Captura.sln -t:Restore @common
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($proj in 'src/Captura/Captura.csproj', 'src/Captura.Console/Captura.Console.csproj') {
+            msbuild $proj -t:Build @common
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      # ---------- Native BASS libs ----------
+      - uses: actions/cache@v4
+        id: bass
+        with:
+          path: temp/bass-cache
+          key: bass24-v1
+
+      - name: Download BASS
+        if: steps.bass.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force temp/bass-cache | Out-Null
+          foreach ($n in 'bass24', 'bassmix24') {
+            Invoke-WebRequest "https://www.un4seen.com/files/$n.zip" -OutFile "temp/$n.zip"
+            Expand-Archive "temp/$n.zip" "temp/bass-cache/$n" -Force
+          }
+
+      # ---------- Assemble dist/ (same layout as build.cake) ----------
+      - name: Populate dist
+        shell: pwsh
+        run: |
+          $ui  = "src/Captura/bin/$env:CONFIGURATION"
+          $cli = "src/Captura.Console/bin/$env:CONFIGURATION"
+          $dist = 'dist'
+          Remove-Item $dist -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$dist/lib" | Out-Null
+
+          # BASS (32-bit, as the original build did)
+          Copy-Item temp/bass-cache/bass24/bass.dll       "$dist/lib/"
+          Copy-Item temp/bass-cache/bassmix24/bassmix.dll "$dist/lib/"
+
+          Copy-Item "$cli/*.exe*" $dist
+          Copy-Item "$ui/*.exe*"  $dist
+          Copy-Item "$cli/lib/*" "$dist/lib/" -Recurse -Force
+          Copy-Item "$ui/lib/*"  "$dist/lib/" -Recurse -Force
+          Copy-Item "$ui/Languages" "$dist/languages" -Recurse
+          Copy-Item "$ui/keymaps"   "$dist/keymaps"   -Recurse
+          Copy-Item licenses        "$dist/licenses"  -Recurse
+
+          if (-not (Test-Path "$dist/captura.exe")) { throw 'captura.exe missing from dist' }
+          Get-ChildItem $dist -Recurse | Select-Object -First 60 FullName
+
+      # ---------- Portable zip ----------
+      - name: Pack portable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force temp | Out-Null
+          Compress-Archive dist/* "temp/Captura-${{ steps.ver.outputs.version }}-Portable.zip" -Force
+
+      # ---------- Installer ----------
+      - name: Pack installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc /Qp "/DMyAppVersion=${{ steps.ver.outputs.version }}" Inno.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Move-Item temp/Captura-Setup.exe "temp/Captura-${{ steps.ver.outputs.version }}-Setup.exe" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: captura-${{ steps.ver.outputs.version }}
+          path: |
+            temp/Captura-*-Portable.zip
+            temp/Captura-*-Setup.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    # Only publish from pushes (branch or tag), never from pull requests
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: captura-${{ needs.build.outputs.version }}
+          path: out
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Captura ${{ needs.build.outputs.tag }}
+          prerelease: ${{ needs.build.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            out/Captura-*-Portable.zip
+            out/Captura-*-Setup.exe
