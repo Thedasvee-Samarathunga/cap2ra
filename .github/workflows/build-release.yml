@@ -31,12 +31,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Whole source tree is kept in one archive to stay under GitHub's upload limits
+      # Source lives in Captura-src.zip. Files committed loose in the repo (e.g. src/...) WIN over
+      # the copies inside the zip, so fixes can be pasted in without re-zipping.
       - name: Unpack source
         shell: pwsh
         run: |
-          Expand-Archive Captura-src.zip -DestinationPath . -Force
+          if (Test-Path Captura-src.zip) {
+            Expand-Archive Captura-src.zip -DestinationPath _srczip -Force
+            # /XC /XN /XO = skip files that already exist in the repo
+            robocopy _srczip . /E /XC /XN /XO /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+            Remove-Item _srczip -Recurse -Force
+          }
           if (-not (Test-Path src/Captura.sln)) { throw 'src/Captura.sln missing after unpack' }
+          exit 0
 
       - uses: microsoft/setup-msbuild@v2
 
@@ -90,7 +98,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.nuget/packages
-          key: nuget-${{ hashFiles('Captura-src.zip') }}
+          key: nuget-${{ hashFiles('Captura-src.zip', 'src/**/*.csproj') }}
           restore-keys: nuget-
 
       # ---------- Build ----------
@@ -132,7 +140,7 @@ jobs:
           Remove-Item $dist -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force "$dist/lib" | Out-Null
 
-          # BASS (32-bit, as the original build did)
+          # BASS 32-bit (the executables are built Prefer32Bit to match)
           Copy-Item temp/bass-cache/bass24/bass.dll       "$dist/lib/"
           Copy-Item temp/bass-cache/bassmix24/bassmix.dll "$dist/lib/"
 
